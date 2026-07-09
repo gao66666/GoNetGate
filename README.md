@@ -75,18 +75,17 @@ type Task struct {
 ###  RPC 字段必须大写
 Go的 `net/rpc` 底层用 `gob` 编码，只序列化大写字母开头的导出字段。
 CoordinatorReply的字段写成小写，worker那边收到全是零值，debug了半天。
-**教训**：跨RPC的结构体字段必须大写。
 
 ###  Windows 跨盘重命名静默失败
 `os.CreateTemp("", ...)` 在系统临时目录（C盘）创建文件，`os.Rename` 到工作目录（E盘）。
 Windows不支持跨盘原子重命名，但Rename返回的error被忽略了，等到reduce阶段找不到中间文件才崩溃。
-**教训**：CreateTemp的目录要和目标文件在同一盘符，error不要忽略。
+CreateTemp的目录要和目标文件在同一盘符，error不要忽略。
 
 ###  计数器不能用来判断"是否全部完成"
 一开始用finishedMaps/finishedReduce计数器，每收到一次report就+1。
 但crash场景下，一个分区可能被反复重新分配、反复完成上报，
 计数器虚高达到nReduce，coordinator以为全做完了提前退出。
-**教训**："全完成"应该用每个文件/每个分区的完成位来判断，而不是总数。
+"全完成"应该用每个文件/每个分区的完成位来判断，而不是总数。
 
 ###  超时释放要覆盖所有资源
 map超时释放 `used[fileIndex]`，但reduce超时忘了释放 `reduceUsed[index]`。
