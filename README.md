@@ -74,7 +74,7 @@ type Task struct {
 
 ###  RPC 字段必须大写
 Go的 `net/rpc` 底层用 `gob` 编码，只序列化大写字母开头的导出字段。
-CoordinatorReply的字段写成小写，worker那边收到全是零值，debug了半天。
+
 
 ###  Windows 跨盘重命名静默失败
 `os.CreateTemp("", ...)` 在系统临时目录（C盘）创建文件，`os.Rename` 到工作目录（E盘）。
