@@ -28,6 +28,7 @@ type Task struct {
 	State     TaskState
 	WorkerID  string
 	File      string //给map worker匹配的文件名字
+	FileIndex int    //文件在files数组中的索引，用于超时重置
 	index     int    //给reduce worker匹配的index
 	Type      string //任务类型，map或者reduce
 	startTime time.Time
@@ -52,9 +53,8 @@ type Coordinator struct {
 	used            []bool //表示文件是否被使用
 	freeTaskPool    []*Task
 	taskMap         map[string]*Task
-	fileMap         map[string]int
 	state           string
-	finishedWorkers int
+	finishedMaps    int
 	finishedReduce  int
 	nextReduceIndex int //给reduce worker分配的index
 }
@@ -107,6 +107,7 @@ func (c *Coordinator) RequestMapTask(args *RequestArgs, reply *CoordinatorReply)
 
 	c.used[numL] = true //标识第numL个文件已经被使用
 	newTask.File = c.files[numL]
+	newTask.FileIndex = numL
 	newTask.State = InProgress
 	newTask.startTime = time.Now() //更新任务的开始时间
 	c.taskMap[newTask.ID] = newTask
@@ -127,8 +128,8 @@ func (c *Coordinator) ReportTask(args *ReportArgs, reply *ReportReply) error {
 		c.ReassignTask(task)
 		switch task.Type {
 		case "map":
-			c.finishedWorkers++
-			if c.finishedWorkers == len(c.files) {
+			c.finishedMaps++
+			if c.finishedMaps == len(c.files) {
 				c.state = "mapFinished"
 			}
 		case "reduce":
@@ -150,6 +151,7 @@ func (c *Coordinator) ReportTask(args *ReportArgs, reply *ReportReply) error {
 func (c *Coordinator) ReassignTask(task *Task) {
 	task.State = Idle
 	task.File = ""
+	task.FileIndex = -1
 	c.freeTaskPool = append(c.freeTaskPool, task)
 	delete(c.taskMap, task.ID)
 }
@@ -164,8 +166,7 @@ func (c *Coordinator) CheckTaskTimeout() {
 
 		for _, task := range c.taskMap {
 			if task.State == InProgress && time.Since(task.startTime) > 10*time.Second {
-				file := task.File
-				c.used[c.fileMap[file]] = false
+				c.used[task.FileIndex] = false
 				c.ReassignTask(task)
 			}
 		}
@@ -230,14 +231,9 @@ func (c *Coordinator) Done() bool {
 // main/mrcoordinator.go calls this function.
 // nReduce is the number of reduce tasks to use.
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
-	c := Coordinator{files: files, nReduce: nReduce, state: "running", finishedWorkers: 0, finishedReduce: 0, nextReduceIndex: 0}
+	c := Coordinator{files: files, nReduce: nReduce, state: "running", finishedMaps: 0, finishedReduce: 0, nextReduceIndex: 0}
 
-	tempMap := map[string]int{}
-	for i, file := range files {
-		tempMap[file] = i
-	}
 	c.used = make([]bool, len(files))
-	c.fileMap = tempMap
 	c.taskMap = make(map[string]*Task)
 	go c.CheckTaskTimeout()
 	c.server()

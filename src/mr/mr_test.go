@@ -40,11 +40,15 @@ func TestWordCount(t *testing.T) {
 		tmpDir + "/pg-1.txt",
 		tmpDir + "/pg-2.txt",
 		tmpDir + "/pg-3.txt",
+		tmpDir + "/pg-4.txt",
+		tmpDir + "/pg-5.txt",
 	}
 	contents := []string{
-		"hello world hello go",
-		"hello world map reduce",
+		"hello world hello go go go go go",
+		"hello world map reduce map reduce map",
 		"go go go map reduce world",
+		"map reduce map reduce map reduce map reduce",
+		"hello world go map reduce map reduce map",
 	}
 	for i, f := range files {
 		os.WriteFile(f, []byte(contents[i]), 0644)
@@ -53,11 +57,11 @@ func TestWordCount(t *testing.T) {
 	// 生成正确输出（顺序版）
 	correct := computeCorrect(files)
 
-	// 启动 coordinator
-	coord := MakeCoordinator(files, 3)
+	// 启动 coordinator，2 个 worker（文件数 > worker 数）
+	coord := MakeCoordinator(files, 5)
 	time.Sleep(200 * time.Millisecond)
 
-	// 启动 3 个 worker goroutine
+	// 启动 2 个 worker goroutine
 	done := make(chan bool, 3)
 	for i := 0; i < 3; i++ {
 		go func(id int) {
