@@ -35,7 +35,6 @@ task创建与销毁。考虑到复用；我用了一个freeTaskPool存储还没�
 + 先尝试请求map任务：如果成功就处理，完成后report，继续下一轮
 + map没活干了就尝试reduce任务：如果成功就处理，完成后report，继续下一轮
 + 两个都没活干时sleep一会再重试，等待coordinator先退出
->>>>>>> 499fb00 (Lab1: 全部7个测试通过，更新README踩坑记录)
 
 这样worker不会因为暂时没活就退出，等coordinator真正完成所有工作后，
 RPC连接断开，worker自然退出。
@@ -70,7 +69,7 @@ type Task struct {
 
 ## 踩坑记录
 
-一开始只通过了5/7，后面花了不少时间去debug和调整方案。实践才出真知！附上通过纪录
+一开始只通过了5/7，后面花了不少时间去debug和调整方案才全部通过。实践才出真知！附上全部测试通过纪录
 
 PS E:\project\mitLab> docker run --rm mit6824lab
 *** Starting wc test.          
