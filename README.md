@@ -69,44 +69,7 @@ type Task struct {
 
 ## 踩坑记录
 
-一开始只通过了5/7，后面花了不少时间去debug和调整方案才全部通过。实践才出真知！附上全部测试通过纪录
-
-PS E:\project\mitLab> docker run --rm mit6824lab
-*** Starting wc test.          
---- wc test: PASS
-2026/07/09 11:32:57 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:32:57 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:32:57 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-*** Starting indexer test.
-2026/07/09 11:33:03 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:33:03 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
---- indexer test: PASS
-*** Starting map parallelism test.
-2026/07/09 11:33:11 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:33:11 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
---- map parallelism test: PASS
-*** Starting reduce parallelism test.
-2026/07/09 11:33:22 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:33:22 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
---- reduce parallelism test: PASS
-*** Starting job count test.
-2026/07/09 11:33:39 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:33:39 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:33:39 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
---- job count test: PASS
-2026/07/09 11:33:40 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-*** Starting early exit test.
-2026/07/09 11:33:47 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:33:47 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:33:47 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
---- early exit test: PASS
-*** Starting crash test.
-2026/07/09 11:34:16 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:34:16 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:34:16 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
-2026/07/09 11:34:17 dialing:dial unix /var/tmp/824-mr-0: connect: connection refused
---- crash test: PASS
-*** PASSED ALL TESTS
+一开始只通过了5/7，后面花了不少时间去debug和调整方案才全部通过7/7。实践才出真知！
 
 
 ###  RPC 字段必须大写
