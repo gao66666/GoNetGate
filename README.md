@@ -22,7 +22,7 @@ task创建与销毁。考虑到复用；我用了一个freeTaskPool存储还没�
 
 ## 怎么判断所有的map任务或者reduce任务完成了
 依靠report，传过来的args，要表明来自于map worker还是 reduce worker。需要用两个变量放在Coordinator中，纪录已经完成worker数量或者reduce worker数量
-+ finishedWorkers:当数量超过了文件数。Coordinator的状态标记为 mapFinished
++ finishedMaps:当数量超过了文件数。Coordinator的状态标记为 mapFinished
 + finishedReduce:当数量超过了nReduce（分区数量）时，Coordinator的状态标记为reduceFinished
 
 ## worker的执行流程
