@@ -32,3 +32,30 @@ task创建与销毁。考虑到复用；我用了一个freeTaskPool存储还没�
 
 + reduce阶段：发起请求->获得响应（被指定了分区）->根据(文件名-key分区)遍历所有文件取得该分区的结果->进行reduce统计->生成输出文件->report
 当响应被Coordinator拒绝时（分区全部被完成了或者没有可以被分配的分区时）退出循环
+
+## 主要的数据结构
+
+```go
+type Coordinator struct {
+	mu              sync.Mutex
+	files           []string
+	nReduce         int     //分区数量
+	used            []bool //表示文件是否被使用
+	freeTaskPool    []*Task //空闲的task
+	taskMap         map[string]*Task 
+	state           string
+	finishedMaps    int
+	finishedReduce  int
+	nextReduceIndex int //给reduce worker分配的index
+}
+type Task struct {
+	ID        string
+	State     TaskState
+	WorkerID  string
+	File      string //给map worker匹配的文件名字
+	FileIndex int    //文件在files数组中的索引，用于超时重置
+	index     int    //给reduce worker匹配的index
+	Type      string //任务类型，map或者reduce
+	startTime time.Time
+}
+```
