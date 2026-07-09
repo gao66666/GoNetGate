@@ -1,16 +1,9 @@
 package mr
 
-//
-// RPC definitions.
-//
-// remember to capitalize all names.
-//
-
-
-//
-// example to show how to declare the arguments
-// and reply for an RPC.
-//
+import (
+	"os"
+	"strconv"
+)
 
 type ExampleArgs struct {
 	X int
@@ -20,11 +13,12 @@ type ExampleReply struct {
 	Y int
 }
 
-// Add your RPC definitions here.
-
-
-// coordinatorSock returns the address the coordinator listens on.
-// Uses TCP on Windows (Unix sockets not supported), Unix sockets on other platforms.
-func coordinatorSock() string {
-	return "127.0.0.1:1234"
+// returns the network type ("tcp" or "unix") and address
+func coordinatorAddr() (string, string) {
+	if os.Getenv("MR_TCP") != "" {
+		return "tcp", "127.0.0.1:1234"
+	}
+	s := "/var/tmp/824-mr-"
+	s += strconv.Itoa(os.Getuid())
+	return "unix", s
 }

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/rpc"
 	"os"
+	"time"
 )
 
 // Map functions return a slice of KeyValue.
@@ -85,6 +86,13 @@ func workerReduce(reducef func(string, []string) string) CoordinatorReply {
 			file.Close()
 		}
 
+		// check if task is still valid before writing
+		permitReply := ReportReply{}
+		call("Coordinator.TaskPermit", &ReportArgs{TaskID: reply.TaskID}, &permitReply)
+		if !permitReply.Success {
+			return reply
+		}
+
 		// 执行 reduce 函数并写入输出文件
 		outputFileName := fmt.Sprintf("mr-out-%d", reply.Index)
 		outputFile, err := os.Create(outputFileName)
@@ -105,22 +113,21 @@ func Worker(mapf func(string, string) []KeyValue, reducef func(string, []string)
 
 	for {
 		mapReply := wokerMap(mapf)
-		if mapReply.Success == false {
-			break
-		} else {
+		if mapReply.Success {
 			reportReply := ReportReply{}
 			call("Coordinator.ReportTask", &ReportArgs{TaskID: mapReply.TaskID}, &reportReply)
+			continue
 		}
-	}
 
-	for {
 		reduceReply := workerReduce(reducef)
-		if reduceReply.Success == false {
-			break
-		} else {
+		if reduceReply.Success {
 			reportReply := ReportReply{}
 			call("Coordinator.ReportTask", &ReportArgs{TaskID: reduceReply.TaskID}, &reportReply)
+			continue
 		}
+
+		// 都没活干，等 coordinator 退出
+		time.Sleep(time.Second)
 	}
 }
 
@@ -155,7 +162,8 @@ func CallExample() {
 // usually returns true.
 // returns false if something goes wrong.
 func call(rpcname string, args interface{}, reply interface{}) bool {
-	c, err := rpc.DialHTTP("tcp", coordinatorSock())
+	netType, addr := coordinatorAddr()
+	c, err := rpc.DialHTTP(netType, addr)
 	if err != nil {
 		log.Fatal("dialing:", err)
 	}

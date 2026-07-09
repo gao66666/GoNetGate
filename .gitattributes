@@ -1,0 +1,4 @@
+# Shell scripts need LF line endings for Docker/Linux
+*.sh text eol=lf
+# Go source files
+*.go text eol=lf

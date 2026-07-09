@@ -29,6 +29,8 @@ func wcReduce(key string, values []string) string {
 }
 
 func TestWordCount(t *testing.T) {
+	os.Setenv("MR_TCP", "1") // Windows 上用 TCP
+
 	// 创建临时目录，放几个小测试文件
 	tmpDir, err := os.MkdirTemp("", "mr-test-*")
 	if err != nil {

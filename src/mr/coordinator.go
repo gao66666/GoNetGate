@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/rpc"
+	"os"
 	"sync"
 	"time"
 
@@ -51,12 +52,12 @@ type Coordinator struct {
 	files           []string
 	nReduce         int
 	used            []bool //表示文件是否被使用
+	mapCompleted    []bool //表示文件是否已完成map
 	freeTaskPool    []*Task
 	taskMap         map[string]*Task
 	state           string
-	finishedMaps    int
-	finishedReduce  int
-	nextReduceIndex int //给reduce worker分配的index
+	reduceUsed      []bool      //表示reduce分区是否被使用
+	reduceCompleted []bool      //表示reduce分区是否已完成
 }
 
 type RequestArgs struct {
@@ -124,20 +125,41 @@ func (c *Coordinator) ReportTask(args *ReportArgs, reply *ReportReply) error {
 
 	c.mu.Lock()
 	if task, exists := c.taskMap[args.TaskID]; exists {
+		if task.State == Completed {
+			reply.Success = true
+			defer c.mu.Unlock()
+			return nil
+		}
 		task.State = Completed
-		c.ReassignTask(task)
+
+		allDone := false
 		switch task.Type {
 		case "map":
-			c.finishedMaps++
-			if c.finishedMaps == len(c.files) {
+			c.mapCompleted[task.FileIndex] = true
+			allDone = true
+			for i := 0; i < len(c.files); i++ {
+				if !c.mapCompleted[i] {
+					allDone = false
+					break
+				}
+			}
+			if allDone {
 				c.state = "mapFinished"
 			}
 		case "reduce":
-			c.finishedReduce++
-			if c.finishedReduce == c.nReduce {
+			c.reduceCompleted[task.index] = true
+			allDone = true
+			for i := 0; i < c.nReduce; i++ {
+				if !c.reduceCompleted[i] {
+					allDone = false
+					break
+				}
+			}
+			if allDone {
 				c.state = "reduceFinished"
 			}
 		}
+		c.ReassignTask(task)
 		reply.Success = true
 	} else {
 		reply.Success = false
@@ -147,13 +169,27 @@ func (c *Coordinator) ReportTask(args *ReportArgs, reply *ReportReply) error {
 	return nil
 }
 
+// 写文件前鉴权：task 必须在 taskMap 里且处于 InProgress 状态
+// 超时回收或已完成的任务不允许写入
+func (c *Coordinator) TaskPermit(args *ReportArgs, reply *ReportReply) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if task, exists := c.taskMap[args.TaskID]; exists && task.State == InProgress {
+		reply.Success = true
+		return nil
+	}
+	reply.Success = false
+	return nil
+}
+
 // 被已经持有锁的函数调用，重新分配task，这里不需要再加锁
 func (c *Coordinator) ReassignTask(task *Task) {
+	delete(c.taskMap, task.ID)
+	task.ID = GetRandomID()
 	task.State = Idle
 	task.File = ""
 	task.FileIndex = -1
 	c.freeTaskPool = append(c.freeTaskPool, task)
-	delete(c.taskMap, task.ID)
 }
 
 // 一个定时检查tasks里面的task是否超时的函数
@@ -166,7 +202,11 @@ func (c *Coordinator) CheckTaskTimeout() {
 
 		for _, task := range c.taskMap {
 			if task.State == InProgress && time.Since(task.startTime) > 10*time.Second {
-				c.used[task.FileIndex] = false
+				if task.Type == "map" {
+					c.used[task.FileIndex] = false
+				} else if task.Type == "reduce" {
+					c.reduceUsed[task.index] = false
+				}
 				c.ReassignTask(task)
 			}
 		}
@@ -177,7 +217,20 @@ func (c *Coordinator) CheckTaskTimeout() {
 func (c *Coordinator) RequestReduceTask(args *RequestArgs, reply *CoordinatorReply) error {
 
 	c.mu.Lock()
-	if c.state != "mapFinished" || c.nextReduceIndex >= c.nReduce {
+	if c.state != "mapFinished" {
+		reply.Success = false
+		defer c.mu.Unlock()
+		return nil
+	}
+	// 找一个空闲的分区号
+	idx := -1
+	for i := 0; i < c.nReduce; i++ {
+		if !c.reduceUsed[i] && !c.reduceCompleted[i] {
+			idx = i
+			break
+		}
+	}
+	if idx == -1 {
 		reply.Success = false
 		defer c.mu.Unlock()
 		return nil
@@ -189,17 +242,17 @@ func (c *Coordinator) RequestReduceTask(args *RequestArgs, reply *CoordinatorRep
 	} else {
 		newTask = CreateTask("", args.Type, args.ID)
 	}
+	c.reduceUsed[idx] = true
 	newTask.State = InProgress
 	newTask.startTime = time.Now()
 	newTask.Type = "reduce"
-	newTask.index = c.nextReduceIndex
+	newTask.index = idx
 	c.taskMap[newTask.ID] = newTask
 	reply.TaskID = newTask.ID
 	reply.Success = true
 	reply.NReduce = c.nReduce
-	reply.Index = c.nextReduceIndex
+	reply.Index = idx
 	reply.Nfiles = len(c.files)
-	c.nextReduceIndex++
 	defer c.mu.Unlock()
 	return nil
 }
@@ -208,7 +261,11 @@ func (c *Coordinator) RequestReduceTask(args *RequestArgs, reply *CoordinatorRep
 func (c *Coordinator) server() {
 	rpc.Register(c)
 	rpc.HandleHTTP()
-	l, e := net.Listen("tcp", coordinatorSock())
+	netType, addr := coordinatorAddr()
+	if netType == "unix" {
+		os.Remove(addr)
+	}
+	l, e := net.Listen(netType, addr)
 	if e != nil {
 		log.Fatal("listen error:", e)
 	}
@@ -218,22 +275,21 @@ func (c *Coordinator) server() {
 // main/mrcoordinator.go calls Done() periodically to find out
 // if the entire job has finished.
 func (c *Coordinator) Done() bool {
-	ret := false
-
-	if c.state == "reduceFinished" {
-		ret = true
-	}
-
-	return ret
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state == "reduceFinished"
 }
 
 // create a Coordinator.
 // main/mrcoordinator.go calls this function.
 // nReduce is the number of reduce tasks to use.
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
-	c := Coordinator{files: files, nReduce: nReduce, state: "running", finishedMaps: 0, finishedReduce: 0, nextReduceIndex: 0}
+	c := Coordinator{files: files, nReduce: nReduce, state: "running"}
 
 	c.used = make([]bool, len(files))
+	c.mapCompleted = make([]bool, len(files))
+	c.reduceUsed = make([]bool, nReduce)
+	c.reduceCompleted = make([]bool, nReduce)
 	c.taskMap = make(map[string]*Task)
 	go c.CheckTaskTimeout()
 	c.server()
