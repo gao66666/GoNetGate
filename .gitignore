@@ -1,2 +1,19 @@
 # Claude Code 项目配置（含 MEMORY 文件夹）
 .claude/
+
+# Go 构建缓存
+.gocache/
+
+# MIT 6.824 Lab 构建产物和临时文件
+src/**/.*/
+src/main/mr-tmp/
+src/mrtmp.*
+src/824-mrinput-*.txt
+src/main/diff.out
+src/mapreduce/x.txt
+src/pbservice/x.txt
+src/kvpaxos/x.txt
+src/*.so
+src/main/mrcoordinator
+src/main/mrsequential
+src/main/mrworker
