@@ -21,6 +21,7 @@ import (
 	//	"bytes"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	//	"6.824/labgob"
 	"6.824/labrpc"
@@ -50,15 +51,32 @@ type ApplyMsg struct {
 	SnapshotIndex int
 }
 
+
+type Character int
+const (
+	Follower Character = iota
+	Leader
+	Candidate	
+)
+
 //
 // A Go object implementing a single Raft peer.
-//
+// raft 节点
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
-	peers     []*labrpc.ClientEnd // RPC end points of all peers
+	peers     []*labrpc.ClientEnd // RPC end points of all peers-当前节点通往集群中所有节点的 RPC 客户端端点。
 	persister *Persister          // Object to hold this peer's persisted state
 	me        int                 // this peer's index into peers[]
-	dead      int32               // set by Kill()
+	dead      int32               // set by Kill()  /标记当前 Raft 实例是否已经被测试程序关闭。
+
+	character Character // 节点角色
+	currentTerm int // 当前任期号
+	voteFor []int // 当前任期内收到的投票人的ID  (被谁投票了)
+	allowVote bool // 当前任期内是否允许投票,当没收到leader心跳时为true，收到到投票请求，且成功投票后为false
+
+
+	lastHeartbeatTime time.Time // 上一次收到心跳包的时间戳
+	electionTimeout   time.Duration
 
 	// Your data here (2A, 2B, 2C).
 	// Look at the paper's Figure 2 for a description of what
@@ -69,10 +87,18 @@ type Raft struct {
 // return currentTerm and whether this server
 // believes it is the leader.
 func (rf *Raft) GetState() (int, bool) {
-
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
 	var term int
 	var isleader bool
 	// Your code here (2A).
+	term=rf.currentTerm
+	if rf.character == Leader {
+		isleader = true
+	}else {
+		isleader = false
+	}
+
 	return term, isleader
 }
 
@@ -143,6 +169,9 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 //
 type RequestVoteArgs struct {
 	// Your data here (2A, 2B).
+	CurrentTerm    int // 候选人的任期号
+	CandidateIndex int // 候选人的 ID
+
 }
 
 //
@@ -151,13 +180,75 @@ type RequestVoteArgs struct {
 //
 type RequestVoteReply struct {
 	// Your data here (2A).
+	ReplyIndex  int  //投票人的节点ID]
+	ReplyTerm   int  //投票人的任期号
+	VoteIndex   int  // 被投票的节点ID
+	VoteTerm    int  // 被投票的节点请求投票的任期号
+	VoteSuccess bool // 是否愿意给它投票
 }
 
-//
+
+func (rf *Raft)refuseVote(args *RequestVoteArgs, reply *RequestVoteReply) {
+		reply.VoteSuccess = false
+		reply.VoteIndex = args.CandidateIndex
+		reply.VoteTerm = args.CurrentTerm
+		reply.ReplyIndex = rf.me
+		reply.ReplyTerm = rf.currentTerm
+}
+
+
+
+
+func (rf *Raft)acceptVote(args *RequestVoteArgs, reply *RequestVoteReply) {
+
+
+		reply.VoteSuccess = true
+		reply.VoteIndex = args.CandidateIndex
+		reply.VoteTerm = args.CurrentTerm
+		reply.ReplyIndex = rf.me
+		reply.ReplyTerm = rf.currentTerm
+		rf.allowVote = false //标记当前任期内已经投过票
+}
+
+func (rf *Raft)becomFollower(newTerm int) {
+		rf.currentTerm = newTerm
+		rf.character = Follower
+		rf.voteFor = []int{}
+		rf.allowVote = true
+}
+
 // example RequestVote RPC handler.
-//
+//别人发来请求，希望给它投票
 func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (2A, 2B).
+	/****** 别人请求给它投一票   *********/
+	candidateTerm := args.CurrentTerm
+	candidateIndex := args.CandidateIndex
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+
+	/****** 尝试给别人投票   *********/
+	if candidateTerm < rf.currentTerm { //如果请求投票的任期号小于自己的任期号，拒绝投票
+		rf.refuseVote(args, reply)
+		return
+	}else if candidateTerm > rf.currentTerm { //如果请求投票的任期号大于自己的任期号，更新自己的任期号，并且重置投票状态，等下一个请求到来时重新投票
+		rf.becomFollower(candidateTerm)
+	}
+	//检查是否已经投过票
+	if !rf.allowVote { //如果已经投过票，拒绝投票
+		rf.refuseVote(args, reply)
+		return
+	}
+	/****** 先查验自己的身份   *********/
+	if rf.character == Leader { //如果自己是leader，直接拒绝投票
+		rf.refuseVote(args, reply)
+		return
+	}
+	//给它投票
+	rf.acceptVote(args, reply)
+
 }
 
 //
@@ -189,8 +280,38 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 // that the caller passes the address of the reply struct with &, not
 // the struct itself.
 //
+
+
+//请求别人给自己投票
 func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *RequestVoteReply) bool {
+
+
+	/****** 先核验身份，只有candidate才能让别人给自己投票   *********/ 
+	if	 rf.character != Candidate {
+		return false
+	}
+
 	ok := rf.peers[server].Call("Raft.RequestVote", args, reply)
+	rf.mu.Lock()
+	defer rf.mu.unlock()
+	if reply.VoteSuccess && rf.character==Candidate && rf.currnentTerm==reply.VoteTerm { //如果别人同意给自己投票，并且自己还是candidate，并且任期号没有变化{
+
+			rf.voteFor = append(rf.voteFor, reply.ReplyIndex)
+			if rf.character == Candidate && len(rf.voteFor) > len(rf.peers)/2 { //如果自己是candidate，并且收到了超过半数的投票，变为leader
+				rf.character = Leader
+				rf.allowVote = false //变为leader后，不能再投票了
+				rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
+				//立即发送心跳
+				rf.broadcastHeartbeat()
+			}
+		}else {
+			if reply.ReplyTerm > rf.currentTerm { //如果别人拒绝投票，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
+				rf.becomFollower(reply.ReplyTerm)
+			}
+		}
+	
+
+
 	return ok
 }
 
@@ -220,6 +341,142 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	return index, term, isLeader
 }
 
+
+
+type AppendEntriesArgs struct {
+	Term int // leader的任期号
+	LeaderId int // leader的ID
+}
+type AppendEntriesReply struct {
+	Term int // 当前任期号，用于leader去更新自己的任期号
+	Success bool // 是否成功
+}
+
+
+
+//RPC调用时间不确定，不使用锁
+func (rf *Raft) SendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	if reply.Success == false && reply.Term > rf.currentTerm { //如果别人拒绝了，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
+		rf.becomFollower(reply.Term)
+	}
+
+}
+
+//发送心跳包给所有节点
+func (rf *Raft)broadcastHeartbeat() {
+	/********** 检验身份 ***********/
+	if rf.character !=Leader{
+		return
+	}
+	//向所有节点发送心跳
+	for node:=range(rf.peers){
+		if node == rf.me {
+			continue
+		}
+		args := &AppendEntriesArgs{
+			Term: rf.currentTerm,
+			LeaderId: rf.me,
+		}
+		reply := &AppendEntriesReply{}
+		go rf.SendAppendEntries(node, args, reply)
+
+	}
+}
+
+//接收到别人的心跳包
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	/********** 检验别人的任期号 **************/
+	if args.Term < rf.currentTerm {
+		reply.Success = false
+		reply.Term = rf.currentTerm
+		return
+	}else if args.Term > rf.currentTerm {
+		rf.becomFollower(args.Term)
+	}
+	/********** 接受别人的心跳包 **************/
+	rf.allowVote = true //收到心跳包，允许投票
+	rf.allowVoteMe = true //收到心跳包，允许投票给自己
+	reply.Success = true
+	reply.Term = rf.currentTerm
+	rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
+
+}
+
+
+
+func randomElectionTimeout() time.Duration {
+    return time.Duration(400+rand.Intn(300)) * time.Millisecond
+}
+
+
+
+// The ticker go routine starts a new election if this peer hasn't received
+// heartsbeats recently.
+func (rf *Raft) ticker() {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+		for range ticker.C {
+
+			    if rf.killed() {
+					return
+				}
+
+			rf.mu.Lock()
+			// Your code here to check if a leader election should
+			// be started and to randomize sleeping time using
+			// time.Sleep().
+
+			if rf.character == Leader {
+				rf.broadcastHeartbeat()
+			}else {
+				if time.Since(rf.lastElectionReset) >= rf.electionTimeout{ //如果超过1.5秒没有收到心跳包，开始选举
+					rf.character = Candidate
+					rf.currentTerm++
+					rf.allowVote = true
+					rf.voteFor = []int{}
+					rf.voteFor = append(rf.voteFor, rf.me) //给自己投票
+					candidateTerm := rf.currentTerm
+					for node:=range(rf.peers){
+						if node == rf.me {
+							continue
+						}
+						args := &RequestVoteArgs{
+							CurrentTerm: candidateTerm,
+							CandidateIndex: rf.me,
+						}
+						reply := &RequestVoteReply{}
+						go rf.sendRequestVote(node, args, reply)
+					}
+				}else{
+					rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
+					rf.electionTimeout = randomElectionTimeout() //随机化选举超时时间
+				}
+			}
+			rf.mu.Unlock()
+		}
+
+		// Your code here to check if a leader election should
+		// be started and to randomize sleeping time using
+		// time.Sleep().
+
+	
+}
+
+
+
+
+
+
+
+
+
+
+
+
 //
 // the tester doesn't halt goroutines created by Raft after each test,
 // but it does call the Kill() method. your code can use killed() to
@@ -241,17 +498,6 @@ func (rf *Raft) killed() bool {
 	return z == 1
 }
 
-// The ticker go routine starts a new election if this peer hasn't received
-// heartsbeats recently.
-func (rf *Raft) ticker() {
-	for rf.killed() == false {
-
-		// Your code here to check if a leader election should
-		// be started and to randomize sleeping time using
-		// time.Sleep().
-
-	}
-}
 
 //
 // the service or tester wants to create a Raft server. the ports
@@ -270,6 +516,8 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.peers = peers
 	rf.persister = persister
 	rf.me = me
+	rf.lastHeartbeatTime = time.Now()
+	rf.electionTimeout = randomElectionTimeout()
 
 	// Your initialization code here (2A, 2B, 2C).
 

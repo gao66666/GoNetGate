@@ -98,3 +98,31 @@ Completed或超时的task回收放回池子时，没有换新ID。
 导致同样的task ID可以被反复分配、反复上报，
 配合上面的计数器问题，加剧了计数器虚高。另一方面是不好存日志进行后续复现。
 
+# Lab2
+
+## Raft 的核心是状态机，而不是多态
+
+每个 Raft 节点在任意时刻都处于 `Follower`、`Candidate`、`Leader` 三种状态之一。
+这里的角色更适合用枚举状态表示，而不是分别创建三个角色对象，再通过接口或指针实现多态。
+
+Raft 论文描述的核心逻辑就是状态转换：选举超时后成为 Candidate，获得多数票后成为 Leader，
+发现更高 term 后退回 Follower。使用一个明确的 `state` 字段更贴近 Figure 2，也更容易处理并发状态变化和调试。
+
+具体行为可以拆分到 `startElection`、`broadcastHeartbeat`、`becomeFollower`、
+`becomeCandidate`、`becomeLeader` 等方法中。状态转换方法同时维护 term、投票和计时器等相关状态，
+避免这些操作散落在各处。
+
+## 投票流程中发现更高 term 的两个方向
+
+投票流程中，节点可能从两个方向发现比 `currentTerm` 更高的任期：
+
+1. 作为接收方，在 `RequestVote` 中收到 `args.Term > currentTerm` 的投票请求。
+2. 作为 Candidate 请求别人投票后，收到 `reply.Term > currentTerm` 的投票回复。
+
+这两种情况都遵循同一条 Raft 规则：任何 RPC 请求或回复带来的 term 大于
+`currentTerm` 时，节点都要更新 `currentTerm`、转为 Follower，并将 `votedFor` 重置为 `-1`。
+任期只能增加，不能被过期回复改小。
+
+两者的后续处理不同：收到更高 term 的请求时，降级后还要继续判断是否满足投票条件；
+收到更高 term 的回复时，旧 term 的选举已经失效，应停止统计本轮选票。
+因此可以封装统一的 `becomeFollower(newTerm)` 状态转换，但是否重置选举计时器应由具体事件决定。
