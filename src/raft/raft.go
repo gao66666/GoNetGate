@@ -20,6 +20,7 @@ package raft
 import (
 	//	"bytes"
 	"math/rand"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,9 +72,13 @@ type Raft struct {
 	voteFor     []int     // 当前任期内收到的投票人的ID  (被谁投票了)
 	allowVote   bool      // 当前任期内是否允许给别人（也包括自己）投票
 
-	lastHeartbeatTime time.Time // 上一次收到心跳包的时间戳
+	logs              []LogEntry // 日志条目
+	lastHeartbeatTime time.Time  // 上一次收到心跳包的时间戳
 	electionTimeout   time.Duration
+	matchIndex        []int // 对于每一个服务器，已经复制到该节点的日志的最高索引值
+	nextIndex         []int // 对于每一个服务器，下一个需要发送给该节点的那的日志条目的索引值
 
+	commitIndex int // 已知被提交的最高日志条目的索引值
 	// Your data here (2A, 2B, 2C).
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
@@ -156,6 +161,9 @@ type RequestVoteArgs struct {
 	// Your data here (2A, 2B).
 	CurrentTerm    int // 候选人的任期号
 	CandidateIndex int // 候选人的 ID
+	//2B
+	LastLogIndex int //候选人最后的日志条目的索引值
+	LastLogTerm  int //候选人最后的日志条目的任期号
 
 }
 
@@ -195,7 +203,6 @@ func (rf *Raft) becomFollower(newTerm int) {
 	rf.allowVote = true
 }
 
-
 //
 // example code to send a RequestVote RPC to a server.
 // server is the index of the target server in rf.peers[].
@@ -233,6 +240,22 @@ func (rf *Raft) isStateUnchanged(expectedRole Character, expectedTerm int) bool 
 	return rf.character == expectedRole && rf.currentTerm == expectedTerm
 }
 
+func (rf *Raft) becomeLeader() {
+	rf.character = Leader
+	rf.allowVote = false              //变为leader后，不能再投票了
+	rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
+	//立即发送心跳
+	rf.broadcastHeartbeat()
+	//重设下一个需要发送给该节点的那的日志条目的索引值
+	for node := range rf.peers {
+		if node == rf.me {
+			continue
+		}
+		rf.nextIndex[node] = len(rf.logs) + 1
+		rf.matchIndex[node] = 0
+	}
+}
+
 // 请求别人给自己投票
 func (rf *Raft) RequestVote(server int, args *RequestVoteArgs, reply *RequestVoteReply) bool {
 
@@ -248,31 +271,24 @@ func (rf *Raft) RequestVote(server int, args *RequestVoteArgs, reply *RequestVot
 
 		rf.voteFor = append(rf.voteFor, reply.ReplyIndex)
 		if len(rf.voteFor) > len(rf.peers)/2 { //如果自己是candidate，并且收到了超过半数的投票，变为leader
-			rf.character = Leader
-			rf.allowVote = false              //变为leader后，不能再投票了
-			rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
-			//立即发送心跳
-			rf.broadcastHeartbeat()
+			rf.becomeLeader()
+		} else if reply.ReplyTerm > rf.currentTerm { //如果别人拒绝投票，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
+			rf.becomFollower(reply.ReplyTerm)
 		}
-	} else if reply.ReplyTerm > rf.currentTerm { //如果别人拒绝投票，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
-		rf.becomFollower(reply.ReplyTerm)
 	}
 
 	return ok
 }
 
-
-// example RequestVote RPC handler.``
+// example RequestVote RPC handler.“
 // 别人发来请求，希望给它投票
 func (rf *Raft) ReplyRequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	// Your code here (2A, 2B).
 	/****** 别人请求给它投一票   *********/
-	candidateTerm := args.CurrentTerm
-
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-
+	candidateTerm := args.CurrentTerm
 
 	/****** 尝试给别人投票   *********/
 	if candidateTerm < rf.currentTerm { //如果请求投票的任期号小于自己的任期号，拒绝投票
@@ -287,19 +303,22 @@ func (rf *Raft) ReplyRequestVote(args *RequestVoteArgs, reply *RequestVoteReply)
 		return
 	}
 
+	// 检查对方的日志是否至少和自己一样新
+	if args.LastLogIndex < len(rf.logs) && args.LastLogTerm < rf.logs[args.LastLogIndex].Term {
+		rf.refuseVote(args, reply)
+		return
+	}
+
 	//检查是否已经投过票
 	if !rf.allowVote { //如果已经投过票，拒绝投票
 		rf.refuseVote(args, reply)
 		return
-	}else{
-			//给它投票
+	} else {
+		//给它投票
 		rf.acceptVote(args, reply)
 	}
 
-
-
 }
-
 
 // the service using Raft (e.g. a k/v server) wants to start
 // agreement on the next command to be appended to Raft's log. if this
@@ -313,35 +332,147 @@ func (rf *Raft) ReplyRequestVote(args *RequestVoteArgs, reply *RequestVoteReply)
 // if it's ever committed. the second return value is the current
 // term. the third return value is true if this server believes it is
 // the leader.
-func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
 
-	// Your code here (2B).
-
-	return index, term, isLeader
+type LogEntry struct {
+	Command interface{} //命令
+	Term    int         //任期号
 }
 
 type AppendEntriesArgs struct {
-	Term     int // leader的任期号
-	LeaderId int // leader的ID
+	Term         int        // leader的任期号
+	LeaderId     int        // leader的ID
+	Entries      []LogEntry //日志条目（被当做心跳包使用时，这个为空；一次性发送多个日志条目时，这里有值）
+	PrevLogTerm  int        //紧邻新日志条目之前的那个日志条目的任期号
+	PrevLogIndex int        //紧邻新日志条目之前的那个日志条目的索引值
+	CommitIndex  int        // leader 已知被提交的最高日志条目的索引值
 }
 type AppendEntriesReply struct {
 	Term    int  // 当前任期号，用于leader去更新自己的任期号
 	Success bool // 是否成功
 }
 
+func (rf *Raft) checkCommit() {
+	// 把每个节点的 matchIndex 排序，取中位数
+	match := make([]int, len(rf.matchIndex))
+	copy(match, rf.matchIndex)
+	match[rf.me] = len(rf.logs) // leader 自己当然有全部日志
+	sort.Ints(match)
+
+	// 中位数 = 至少半数节点都有的日志索引
+	majorityIndex := match[len(match)/2]
+
+	// 只能提交当前任期的日志（Raft 安全性要求）
+	if majorityIndex > rf.commitIndex && rf.logs[majorityIndex].Term == rf.currentTerm {
+		rf.commitIndex = majorityIndex
+		// 通知 applyCh
+	}
+}
+
+func (rf *Raft) Start(command interface{}) (int, int, bool) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	// Your code here (2B).
+	index := len(rf.logs)
+	term := rf.currentTerm
+	isLeader := true
+	if rf.character != Leader {
+		isLeader = false
+	}
+
+	logEntry := LogEntry{
+		Command: command,
+		Term:    term,
+	}
+	rf.logs = append(rf.logs, logEntry)
+	/************* 开始分发日志 *******************/
+
+	logEntrys := []LogEntry{}
+	commitIndex := rf.commitIndex
+	for node := range rf.peers {
+		if node == rf.me {
+			continue
+		}
+		index := rf.nextIndex[node] //下一个需要发送给该节点的日志条目的索引值
+		logEntrys = rf.logs[index-1:]
+
+		args := &AppendEntriesArgs{
+			Term:         rf.currentTerm,
+			LeaderId:     rf.me,
+			Entries:      logEntrys,
+			PrevLogIndex: index - 1,             //紧邻新日志条目之前的那个日志条目的索引值
+			PrevLogTerm:  rf.logs[index-1].Term, //紧邻新日志条目之前的那个日志条目的任期号
+			CommitIndex:  commitIndex,           // leader 已知被提交的最高日志条目的索引值
+		}
+		reply := &AppendEntriesReply{}
+		go rf.SendAppendEntries(node, args, reply)
+	}
+	//如果收到多个节点的回复，说明日志已经被大多数节点接收，提交日志。
+	//这部分由中位数自行判定，封装在SendAppendEntries函数中，调用checkCommit()函数即可。
+
+	// Your code here (2B).
+
+	return index, term, isLeader
+}
+
 // RPC调用时间不确定，锁的使用范围要考虑
 func (rf *Raft) SendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) {
-	
-	
+
 	rf.peers[server].Call("Raft.AppendEntries", args, reply)
 	rf.mu.Lock()
 	if reply.Success == false && reply.Term > rf.currentTerm { //如果别人拒绝了，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
 		rf.becomFollower(reply.Term)
+		return
 	}
+	if reply.Success {
+		// 这个 follower 确认收到了 → 更新 matchIndex
+		if args.PrevLogIndex+len(args.Entries) > rf.matchIndex[server] {
+			rf.matchIndex[server] = args.PrevLogIndex + len(args.Entries)
+		}
+		rf.nextIndex[server] = rf.matchIndex[server] + 1
+		// 每次更新完就检查是否能提交
+		rf.checkCommit()
+	} else {
+		rf.matchIndex[server]-- //逐渐减少，找到已经匹配的那个
+	}
+
 	rf.mu.Unlock()
+
+}
+
+// 接收到别人的心跳包
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	/********** 身份与任期核验 **************/
+	if args.Term < rf.currentTerm {
+		reply.Success = false
+		reply.Term = rf.currentTerm
+		return
+	} else if args.Term > rf.currentTerm {
+		rf.becomFollower(args.Term)
+		reply.Success = false
+		reply.Term = rf.currentTerm
+		return
+	}
+
+	/********** 日志检测与追加 **********/
+	if len(args.Entries) > 0 {
+		// 检查 PrevLogIndex 处的任期是否匹配
+		if args.PrevLogIndex > len(rf.logs) ||
+			(args.PrevLogIndex > 0 && rf.logs[args.PrevLogIndex-1].Term != args.PrevLogTerm) {
+			reply.Success = false
+			reply.Term = rf.currentTerm
+			return
+		}
+		// 匹配 → 从 PrevLogIndex 处覆盖/追加
+		rf.logs = append(rf.logs[:args.PrevLogIndex], args.Entries...)
+	}
+	/********** 接受别人的心跳包 **************/
+	reply.Success = true
+	reply.Term = rf.currentTerm
+	rf.lastHeartbeatTime = time.Now()            //更新上一次收到心跳包的时间戳
+	rf.electionTimeout = randomElectionTimeout() //随机化选举超时时间
 
 }
 
@@ -357,33 +488,19 @@ func (rf *Raft) broadcastHeartbeat() {
 			continue
 		}
 		args := &AppendEntriesArgs{
-			Term:     rf.currentTerm,
-			LeaderId: rf.me,
+			Term:         rf.currentTerm,
+			LeaderId:     rf.me,
+			PrevLogIndex: rf.nextIndex[node] - 1,
+			PrevLogTerm:  rf.currentTerm,
+			//普通心跳包，直接用当前任期号作为紧邻新日志条目之前的那个日志条目的任期号
+			//这样会被拒绝插入日志，但是可以更新心跳时间戳，避免选举
+			Entries:     []LogEntry{},
+			CommitIndex: rf.commitIndex,
 		}
 		reply := &AppendEntriesReply{}
 		go rf.SendAppendEntries(node, args, reply)
 
 	}
-}
-
-// 接收到别人的心跳包
-func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	/********** 检验别人的任期号 **************/
-	if args.Term < rf.currentTerm {
-		reply.Success = false
-		reply.Term = rf.currentTerm
-		return
-	} else if args.Term > rf.currentTerm {
-		rf.becomFollower(args.Term)
-	}
-	/********** 接受别人的心跳包 **************/
-	reply.Success = true
-	reply.Term = rf.currentTerm
-	rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
-	rf.electionTimeout = randomElectionTimeout() //随机化选举超时时间
-
 }
 
 func randomElectionTimeout() time.Duration {
@@ -416,20 +533,27 @@ func (rf *Raft) ticker() {
 				rf.allowVote = true
 				rf.voteFor = []int{}
 				rf.voteFor = append(rf.voteFor, rf.me) //给自己投票
-					rf.allowVote = false //投过票了，不能再投给别人
+				rf.allowVote = false                   //投过票了，不能再投给别人
 				candidateTerm := rf.currentTerm
 				for node := range rf.peers {
 					if node == rf.me {
 						continue
 					}
+					LastLogIndex := len(rf.logs)
+					LastLogTerm := 0
+					if LastLogIndex > 0 {
+						LastLogTerm = rf.logs[LastLogIndex-1].Term
+					}
 					args := &RequestVoteArgs{
 						CurrentTerm:    candidateTerm,
 						CandidateIndex: rf.me,
+						LastLogIndex:   LastLogIndex,
+						LastLogTerm:    LastLogTerm,
 					}
 					reply := &RequestVoteReply{}
 					go rf.RequestVote(node, args, reply)
 				}
-				}
+			}
 		}
 		rf.mu.Unlock()
 	}
@@ -476,6 +600,11 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.me = me
 	rf.lastHeartbeatTime = time.Now()
 	rf.electionTimeout = randomElectionTimeout()
+	//rf.nextIndex初始化时应该是1
+	for range rf.peers {
+		rf.nextIndex = append(rf.nextIndex, 1)
+		rf.matchIndex = append(rf.matchIndex, 0)
+	}
 
 	// Your initialization code here (2A, 2B, 2C).
 
