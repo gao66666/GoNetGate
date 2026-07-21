@@ -60,6 +60,7 @@ const (
 
 // A Go object implementing a single Raft peer.
 // raft 节点
+
 type Raft struct {
 	mu        sync.Mutex          // Lock to protect shared access to this peer's state
 	peers     []*labrpc.ClientEnd // RPC end points of all peers-当前节点通往集群中所有节点的 RPC 客户端端点。
@@ -79,6 +80,8 @@ type Raft struct {
 	nextIndex         []int // 对于每一个服务器，下一个需要发送给该节点的那的日志条目的索引值
 
 	commitIndex int // 已知被提交的最高日志条目的索引值
+
+	apply chan ApplyMsg // 每次有新的日志条目被提交时，Raft 节点应该通过 applyCh 向服务（或测试程序）发送 ApplyMsg 消息。
 	// Your data here (2A, 2B, 2C).
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
@@ -303,8 +306,14 @@ func (rf *Raft) ReplyRequestVote(args *RequestVoteArgs, reply *RequestVoteReply)
 		return
 	}
 
-	// 检查对方的日志是否至少和自己一样新
-	if args.LastLogIndex < len(rf.logs) && args.LastLogTerm < rf.logs[args.LastLogIndex].Term {
+	//比最后一条的 Term → 谁的 Term 大谁更新
+	//Term 相同 → 比谁的日志更长
+	myLastTerm := 0
+	if len(rf.logs) > 0 {
+		myLastTerm = rf.logs[len(rf.logs)-1].Term
+	}
+	if args.LastLogTerm < myLastTerm || (args.LastLogTerm == myLastTerm && args.LastLogIndex < len(rf.logs)) {
+		//任期更小，或者任期相同，日志更短就拒绝投票
 		rf.refuseVote(args, reply)
 		return
 	}
@@ -365,6 +374,11 @@ func (rf *Raft) checkCommit() {
 	if majorityIndex > rf.commitIndex && rf.logs[majorityIndex].Term == rf.currentTerm {
 		rf.commitIndex = majorityIndex
 		// 通知 applyCh
+		rf.apply <- ApplyMsg{
+			CommandValid: true,
+			Command:      rf.logs[rf.commitIndex].Command,
+			CommandIndex: rf.commitIndex + 1, // 索引从 1 开始
+		}
 	}
 }
 
