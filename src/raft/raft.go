@@ -84,6 +84,8 @@ type Raft struct {
 	apply chan ApplyMsg // 每次有新的日志条目被提交时，Raft 节点应该通过 applyCh 向服务（或测试程序）发送 ApplyMsg 消息。
 	// Your data here (2A, 2B, 2C).
 	// Look at the paper's Figure 2 for a description of what
+
+	lastAppliedIndex int // 已经被应用到状态机的最高日志条目的索引值
 	// state a Raft server must maintain.
 
 }
@@ -246,9 +248,7 @@ func (rf *Raft) isStateUnchanged(expectedRole Character, expectedTerm int) bool 
 func (rf *Raft) becomeLeader() {
 	rf.character = Leader
 	rf.allowVote = false              //变为leader后，不能再投票了
-	rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
-	//立即发送心跳
-	rf.broadcastHeartbeat()
+	
 	//重设下一个需要发送给该节点的那的日志条目的索引值
 	for node := range rf.peers {
 		if node == rf.me {
@@ -257,6 +257,9 @@ func (rf *Raft) becomeLeader() {
 		rf.nextIndex[node] = len(rf.logs) + 1
 		rf.matchIndex[node] = 0
 	}
+	rf.lastHeartbeatTime = time.Now() //更新上一次收到心跳包的时间戳
+	//立即发送心跳
+	rf.broadcastHeartbeat()
 }
 
 // 请求别人给自己投票
@@ -371,26 +374,50 @@ func (rf *Raft) checkCommit() {
 	majorityIndex := match[len(match)/2]
 
 	// 只能提交当前任期的日志（Raft 安全性要求）
-	if majorityIndex > rf.commitIndex && rf.logs[majorityIndex].Term == rf.currentTerm {
+	if majorityIndex > rf.commitIndex && rf.logs[majorityIndex-1].Term == rf.currentTerm {
 		rf.commitIndex = majorityIndex
-		// 通知 applyCh
-		rf.apply <- ApplyMsg{
-			CommandValid: true,
-			Command:      rf.logs[rf.commitIndex].Command,
-			CommandIndex: rf.commitIndex + 1, // 索引从 1 开始
-		}
 	}
+
 }
+func (rf *Raft) applyLogs() {
+	for !rf.killed() {
+		rf.mu.Lock()
+
+		if rf.lastAppliedIndex >= rf.commitIndex {
+			rf.mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+
+		next := rf.lastAppliedIndex + 1
+		// 在锁内根据 next 构造 ApplyMsg
+		
+		applyMsg := ApplyMsg{
+			CommandValid: true,
+			Command:      rf.logs[next-1].Command,
+			CommandIndex: next,
+		}
+		rf.mu.Unlock()
+		rf.apply <- applyMsg
+
+		rf.mu.Lock()
+		rf.lastAppliedIndex = next
+		rf.mu.Unlock()
+	}
+
+}
+
 
 func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	// Your code here (2B).
-	index := len(rf.logs)
+	index := len(rf.logs)+1
 	term := rf.currentTerm
 	isLeader := true
 	if rf.character != Leader {
 		isLeader = false
+		return index, term, isLeader
 	}
 
 	logEntry := LogEntry{
@@ -406,15 +433,19 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 		if node == rf.me {
 			continue
 		}
-		index := rf.nextIndex[node] //下一个需要发送给该节点的日志条目的索引值
-		logEntrys = rf.logs[index-1:]
+		nextIndex := rf.nextIndex[node] //下一个需要发送给该节点的日志条目的索引值
+		logEntrys = rf.logs[nextIndex-1:]
+		prevLogTerm := 0
+		if nextIndex > 1 {
+			prevLogTerm = rf.logs[nextIndex-2].Term //紧邻新日志条目之前的那个日志条目的任期号
+		}
 
 		args := &AppendEntriesArgs{
 			Term:         rf.currentTerm,
 			LeaderId:     rf.me,
 			Entries:      logEntrys,
-			PrevLogIndex: index - 1,             //紧邻新日志条目之前的那个日志条目的索引值
-			PrevLogTerm:  rf.logs[index-1].Term, //紧邻新日志条目之前的那个日志条目的任期号
+			PrevLogIndex: nextIndex - 1,             //紧邻新日志条目之前的那个日志条目的索引值
+			PrevLogTerm:  prevLogTerm, //紧邻新日志条目之前的那个日志条目的任期号
 			CommitIndex:  commitIndex,           // leader 已知被提交的最高日志条目的索引值
 		}
 		reply := &AppendEntriesReply{}
@@ -431,8 +462,12 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 // RPC调用时间不确定，锁的使用范围要考虑
 func (rf *Raft) SendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) {
 
-	rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	ok:=rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	if !ok {
+		return
+	}
 	rf.mu.Lock()
+	defer rf.mu.Unlock()
 	if reply.Success == false && reply.Term > rf.currentTerm { //如果别人拒绝了，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
 		rf.becomFollower(reply.Term)
 		return
@@ -449,7 +484,6 @@ func (rf *Raft) SendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 		rf.matchIndex[server]-- //逐渐减少，找到已经匹配的那个
 	}
 
-	rf.mu.Unlock()
 
 }
 
@@ -614,6 +648,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.me = me
 	rf.lastHeartbeatTime = time.Now()
 	rf.electionTimeout = randomElectionTimeout()
+	rf.apply = applyCh
 	//rf.nextIndex初始化时应该是1
 	for range rf.peers {
 		rf.nextIndex = append(rf.nextIndex, 1)
@@ -627,6 +662,7 @@ func Make(peers []*labrpc.ClientEnd, me int,
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
+	go rf.applyLogs() //启动日志应用协程
 
 	return rf
 }
