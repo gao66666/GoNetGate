@@ -199,6 +199,8 @@ func (rf *Raft) acceptVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	reply.ReplyIndex = rf.me
 	reply.ReplyTerm = rf.currentTerm
 	rf.allowVote = false //标记当前任期内已经投过票
+	rf.lastHeartbeatTime = time.Now()
+	rf.electionTimeout = randomElectionTimeout()
 }
 
 func (rf *Raft) becomFollower(newTerm int) {
@@ -272,14 +274,15 @@ func (rf *Raft) RequestVote(server int, args *RequestVoteArgs, reply *RequestVot
 
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+	if reply.ReplyTerm > rf.currentTerm { //发现更高任期，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
+		rf.becomFollower(reply.ReplyTerm)
+		return false
+	}
 	// 检查有没有过期：角色还是 Candidate、任期没变
 	if reply.VoteSuccess && rf.isStateUnchanged(Candidate, args.CurrentTerm) {
-
 		rf.voteFor = append(rf.voteFor, reply.ReplyIndex)
 		if len(rf.voteFor) > len(rf.peers)/2 { //如果自己是candidate，并且收到了超过半数的投票，变为leader
 			rf.becomeLeader()
-		} else if reply.ReplyTerm > rf.currentTerm { //如果别人拒绝投票，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
-			rf.becomFollower(reply.ReplyTerm)
 		}
 	}
 
@@ -359,8 +362,10 @@ type AppendEntriesArgs struct {
 	CommitIndex  int        // leader 已知被提交的最高日志条目的索引值
 }
 type AppendEntriesReply struct {
-	Term    int  // 当前任期号，用于leader去更新自己的任期号
-	Success bool // 是否成功
+	Term          int  // 当前任期号，用于leader去更新自己的任期号
+	Success       bool // 是否成功
+	ConflictTerm  int  // PrevLogIndex 存在但任期不匹配时，Follower 在该位置的任期
+	ConflictIndex int  // 冲突任期首次出现的位置；日志过短时为 Follower 的下一条日志索引
 }
 
 func (rf *Raft) checkCommit() {
@@ -427,14 +432,14 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	rf.logs = append(rf.logs, logEntry)
 	/************* 开始分发日志 *******************/
 
-	logEntrys := []LogEntry{}
+
 	commitIndex := rf.commitIndex
 	for node := range rf.peers {
 		if node == rf.me {
 			continue
 		}
 		nextIndex := rf.nextIndex[node] //下一个需要发送给该节点的日志条目的索引值
-		logEntrys = rf.logs[nextIndex-1:]
+		logEntrys := append([]LogEntry(nil), rf.logs[nextIndex-1:]...)
 		prevLogTerm := 0
 		if nextIndex > 1 {
 			prevLogTerm = rf.logs[nextIndex-2].Term //紧邻新日志条目之前的那个日志条目的任期号
@@ -462,16 +467,20 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 // RPC调用时间不确定，锁的使用范围要考虑
 func (rf *Raft) SendAppendEntries(server int, args *AppendEntriesArgs, reply *AppendEntriesReply) {
 
-	ok:=rf.peers[server].Call("Raft.AppendEntries", args, reply)
+	ok := rf.peers[server].Call("Raft.AppendEntries", args, reply)
 	if !ok {
 		return
 	}
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	if reply.Success == false && reply.Term > rf.currentTerm { //如果别人拒绝了，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
+	if reply.Term > rf.currentTerm { //如果别人拒绝了，并且任期号大于自己的任期号，说明自己已经落后了，变为follower
 		rf.becomFollower(reply.Term)
 		return
 	}
+	if rf.isStateUnchanged(Leader, args.Term) == false { //如果自己不是leader了，或任期不对
+		return
+	}
+
 	if reply.Success {
 		// 这个 follower 确认收到了 → 更新 matchIndex
 		if args.PrevLogIndex+len(args.Entries) > rf.matchIndex[server] {
@@ -481,7 +490,28 @@ func (rf *Raft) SendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 		// 每次更新完就检查是否能提交
 		rf.checkCommit()
 	} else {
-		rf.matchIndex[server]-- //逐渐减少，找到已经匹配的那个
+		// 只有回复仍对应当前 nextIndex 时才回退，忽略过期失败回复。
+		if args.PrevLogIndex+1 == rf.nextIndex[server] && rf.nextIndex[server] > 1 {
+			nextIndex := reply.ConflictIndex
+
+			// 如果 Leader 也有冲突任期，直接跳到该任期最后一条日志的后一位。
+			if reply.ConflictTerm != -1 {
+				for i := len(rf.logs) - 1; i >= 0; i-- {
+					if rf.logs[i].Term == reply.ConflictTerm {
+						nextIndex = i + 2 // i 是 0-based；下一条 Raft 索引需要再加 1。
+						break
+					}
+				}
+			}
+
+			if nextIndex < 1 {
+				nextIndex = 1
+			}
+			if nextIndex > len(rf.logs)+1 {
+				nextIndex = len(rf.logs) + 1
+			}
+			rf.nextIndex[server] = nextIndex
+		}
 	}
 
 
@@ -493,34 +523,63 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	defer rf.mu.Unlock()
 
 	/********** 身份与任期核验 **************/
+
+	if args.Term > rf.currentTerm {
+		rf.becomFollower(args.Term)
+	}
+	if args.Term == rf.currentTerm && rf.character != Follower { //如果自己是候选人，并且任期号相同，说明自己落后了，变为follower
+		rf.character = Follower //变换角色，但是不重置投票状态，否则可能在一个任期内会重复投票
+	}
+
 	if args.Term < rf.currentTerm {
 		reply.Success = false
 		reply.Term = rf.currentTerm
 		return
-	} else if args.Term > rf.currentTerm {
-		rf.becomFollower(args.Term)
+	}
+	rf.lastHeartbeatTime = time.Now()
+	rf.electionTimeout = randomElectionTimeout() //随机化选举超时时间
+	/********** 日志检测与追加 **********/
+	// 检查 PrevLogIndex 处的任期是否匹配
+	if args.PrevLogIndex > len(rf.logs) { // 即使是空心跳也要检测前置日志。
 		reply.Success = false
 		reply.Term = rf.currentTerm
+		reply.ConflictTerm = -1
+		reply.ConflictIndex = len(rf.logs) + 1
 		return
 	}
 
-	/********** 日志检测与追加 **********/
-	if len(args.Entries) > 0 {
-		// 检查 PrevLogIndex 处的任期是否匹配
-		if args.PrevLogIndex > len(rf.logs) ||
-			(args.PrevLogIndex > 0 && rf.logs[args.PrevLogIndex-1].Term != args.PrevLogTerm) {
-			reply.Success = false
-			reply.Term = rf.currentTerm
-			return
+	if args.PrevLogIndex > 0 && rf.logs[args.PrevLogIndex-1].Term != args.PrevLogTerm {
+		reply.Success = false
+		reply.Term = rf.currentTerm
+		reply.ConflictTerm = rf.logs[args.PrevLogIndex-1].Term
+		reply.ConflictIndex = args.PrevLogIndex
+
+		// 找到该冲突任期在 Follower 日志中第一次出现的 Raft 索引。
+		for reply.ConflictIndex > 1 &&
+			rf.logs[reply.ConflictIndex-2].Term == reply.ConflictTerm {
+			reply.ConflictIndex--
 		}
-		// 匹配 → 从 PrevLogIndex 处覆盖/追加
-		rf.logs = append(rf.logs[:args.PrevLogIndex], args.Entries...)
+		return
+	}
+
+	for i := 0; i < len(args.Entries); i++ {
+		localPos := args.PrevLogIndex + i
+
+		if localPos >= len(rf.logs) {
+			rf.logs = append(rf.logs, args.Entries[i:]...)
+			break
+		}
+
+		if rf.logs[localPos].Term != args.Entries[i].Term {
+			rf.logs = append(rf.logs[:localPos], args.Entries[i:]...)
+			break
+		}
 	}
 	/********** 接受别人的心跳包 **************/
 	reply.Success = true
 	reply.Term = rf.currentTerm
-	rf.lastHeartbeatTime = time.Now()            //更新上一次收到心跳包的时间戳
-	rf.electionTimeout = randomElectionTimeout() //随机化选举超时时间
+	rf.commitIndex = max(rf.commitIndex, min(args.CommitIndex, args.PrevLogIndex+len(args.Entries))) //更新已知被提交的最高日志条目的索引值
+	//这里用min是因为，这个args.commitIndex是Leader的commitIndex，可能比自己已经提交的commitIndex还要大，不能直接用max，否则会导致自己提交了还没应用的日志条目。
 
 }
 
@@ -530,19 +589,27 @@ func (rf *Raft) broadcastHeartbeat() {
 	if rf.character != Leader {
 		return
 	}
+
+
 	//向所有节点发送心跳
 	for node := range rf.peers {
 		if node == rf.me {
 			continue
 		}
+		prevLogTerm := 0
+		nextIndex := rf.nextIndex[node]
+		prevLogIndex := nextIndex - 1
+		if prevLogIndex > 0 {
+			prevLogTerm = rf.logs[prevLogIndex-1].Term
+		}
+		entries := append([]LogEntry(nil), rf.logs[nextIndex-1:]...)
 		args := &AppendEntriesArgs{
 			Term:         rf.currentTerm,
 			LeaderId:     rf.me,
-			PrevLogIndex: rf.nextIndex[node] - 1,
-			PrevLogTerm:  rf.currentTerm,
+			PrevLogIndex: prevLogIndex,
+			PrevLogTerm:  prevLogTerm,
 			//普通心跳包，直接用当前任期号作为紧邻新日志条目之前的那个日志条目的任期号
-			//这样会被拒绝插入日志，但是可以更新心跳时间戳，避免选举
-			Entries:     []LogEntry{},
+			Entries:     entries,
 			CommitIndex: rf.commitIndex,
 		}
 		reply := &AppendEntriesReply{}
@@ -583,6 +650,8 @@ func (rf *Raft) ticker() {
 				rf.voteFor = append(rf.voteFor, rf.me) //给自己投票
 				rf.allowVote = false                   //投过票了，不能再投给别人
 				candidateTerm := rf.currentTerm
+				rf.lastHeartbeatTime = time.Now()
+				rf.electionTimeout = randomElectionTimeout()
 				for node := range rf.peers {
 					if node == rf.me {
 						continue
