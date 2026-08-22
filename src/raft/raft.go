@@ -52,6 +52,11 @@ type Raft struct {
 	commitIndex      int
 	apply            chan ApplyMsg
 	lastAppliedIndex int
+
+	lastIncludedIndex int //快照中包含的最后一条日志索引
+	lastIncludedTerm  int //快照中包含的最后一条日志任期
+
+	pendingSnapshot *ApplyMsg // 2D：下一个需要发送的快照；nil 表示没有。
 }
 
 // GetState 返回当前任期及当前节点是否自认为 leader。
@@ -75,21 +80,11 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	rf.logs = append(rf.logs, LogEntry{Command: command, Term: term})
 	rf.persist()
 	rf.checkCommit() // 避免单节点不会提交，立即尝试提交 leader 自己的日志。
-	commitIndex := rf.commitIndex
 	for node := range rf.peers {
 		if node == rf.me {
 			continue
 		}
-		nextIndex := rf.nextIndex[node]
-		args := &AppendEntriesArgs{
-			Term:         rf.currentTerm,
-			LeaderId:     rf.me,
-			Entries:      rf.entriesFrom(nextIndex),
-			PrevLogIndex: nextIndex - 1,
-			PrevLogTerm:  rf.logTermAt(nextIndex - 1),
-			CommitIndex:  commitIndex,
-		}
-		go rf.SendAppendEntries(node, args, &AppendEntriesReply{})
+		rf.sendReplication(node)
 	}
 
 	return index, term, true
@@ -123,6 +118,17 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.voteFor = -1
 
 	rf.readPersist(persister.ReadRaftState())
+	if rf.lastIncludedIndex > 0 {
+		// 被快照覆盖的日志已不会重放，恢复后从快照边界继续 apply。
+		rf.commitIndex = rf.lastIncludedIndex
+		rf.lastAppliedIndex = rf.lastIncludedIndex
+		rf.pendingSnapshot = &ApplyMsg{
+			SnapshotValid: true,
+			Snapshot:      persister.ReadSnapshot(),
+			SnapshotTerm:  rf.lastIncludedTerm,
+			SnapshotIndex: rf.lastIncludedIndex,
+		}
+	}
 
 	go rf.ticker()
 	go rf.applyLogs()

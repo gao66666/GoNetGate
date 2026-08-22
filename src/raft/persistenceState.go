@@ -6,20 +6,9 @@ import (
 	"6.824/labgob"
 )
 
-// persist 将 currentTerm、voteFor 与 logs 保存到稳定存储。
-// 2C 实现时，dummy 日志也必须一并保存。
+// persist 保存全部 Raft 持久状态。
 func (rf *Raft) persist() {
-	var buffer bytes.Buffer
-	encoder := labgob.NewEncoder(&buffer)
-
-	// 编码顺序必须与 readPersist 的解码顺序完全一致。
-	if encoder.Encode(rf.currentTerm) != nil ||
-		encoder.Encode(rf.voteFor) != nil ||
-		encoder.Encode(rf.logs) != nil {
-		return
-	}
-
-	rf.persister.SaveRaftState(buffer.Bytes())
+	rf.persister.SaveRaftState(rf.encodePersistentState())
 }
 
 // readPersist 从稳定存储恢复 Raft 状态。
@@ -32,25 +21,70 @@ func (rf *Raft) readPersist(data []byte) {
 	decoder := labgob.NewDecoder(bytes.NewBuffer(data))
 	var currentTerm int
 	var voteFor int
+	var lastIncludedIndex int
+	var lastIncludedTerm int
 	var logs []LogEntry
 	if decoder.Decode(&currentTerm) != nil ||
 		decoder.Decode(&voteFor) != nil ||
+		decoder.Decode(&lastIncludedIndex) != nil ||
+		decoder.Decode(&lastIncludedTerm) != nil ||
 		decoder.Decode(&logs) != nil {
 		return
 	}
 
 	rf.currentTerm = currentTerm
 	rf.voteFor = voteFor
+	rf.lastIncludedIndex = lastIncludedIndex
+	rf.lastIncludedTerm = lastIncludedTerm
 	rf.logs = logs
 }
 
 // CondInstallSnapshot 在 2D 中安装来自 Raft 的快照。
+// 确保是安装的最新快照，且快照对应的日志已被应用到状态机。
 func (rf *Raft) CondInstallSnapshot(lastIncludedTerm int, lastIncludedIndex int, snapshot []byte) bool {
-	// Your code here (2D).
-	return true
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	// ReceiveInstallSnapshot 已安装并持久化 Raft 快照。
+	// 仅当该 ApplyMsg 仍对应当前快照边界时，状态机才可安装它。
+	return rf.lastIncludedIndex == lastIncludedIndex &&
+		rf.lastIncludedTerm == lastIncludedTerm
+}
+
+func (rf *Raft) encodePersistentState() []byte {
+	var buffer bytes.Buffer
+	encoder := labgob.NewEncoder(&buffer)
+
+	encoder.Encode(rf.currentTerm)
+	encoder.Encode(rf.voteFor)
+	encoder.Encode(rf.lastIncludedIndex)
+	encoder.Encode(rf.lastIncludedTerm)
+	encoder.Encode(rf.logs)
+
+	return buffer.Bytes()
 }
 
 // Snapshot 在 2D 中裁剪已包含在快照内的日志。
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
-	// Your code here (2D).
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+
+	// snapshot 必须对应已实际 apply 的日志。
+	if index <= rf.lastIncludedIndex || index > rf.lastAppliedIndex {
+		return
+	}
+
+	oldOffset := index - rf.lastIncludedIndex
+	includedTerm := rf.logTermAt(index)
+	suffix := rf.logs[oldOffset+1:]
+
+	rf.lastIncludedIndex = index
+	rf.lastIncludedTerm = includedTerm
+	rf.logs = append([]LogEntry{{Term: includedTerm}}, suffix...)
+
+	// 截断后的 Raft 状态与 snapshot 必须原子保存。
+	rf.persister.SaveStateAndSnapshot(
+		rf.encodePersistentState(),
+		snapshot,
+	)
 }

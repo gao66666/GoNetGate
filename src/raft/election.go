@@ -134,11 +134,11 @@ func (rf *Raft) ticker() {
 		if rf.character == Leader {
 			rf.broadcastHeartbeat()
 		} else if time.Since(rf.lastHeartbeatTime) >= rf.electionTimeout {
-				rf.character = Candidate
-				rf.currentTerm++
-				rf.voteFor = rf.me
-				rf.persist()
-				rf.votesGranted = map[int]bool{rf.me: true}
+			rf.character = Candidate
+			rf.currentTerm++
+			rf.voteFor = rf.me
+			rf.persist()
+			rf.votesGranted = map[int]bool{rf.me: true}
 			if len(rf.votesGranted) > len(rf.peers)/2 {
 				rf.becomeLeader()
 				return
