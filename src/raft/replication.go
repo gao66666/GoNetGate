@@ -85,15 +85,11 @@ func (rf *Raft) SendAppendEntries(server int, args *AppendEntriesArgs, reply *Ap
 	rf.dealAppendEntriesConflict(server, reply)
 }
 
-// 调用方必须持有 rf.mu。
-func (rf *Raft) dealAppendEntriesConflict(
-	server int,
-	reply *AppendEntriesReply,
-) {
+func (rf *Raft) dealAppendEntriesConflict(server int, reply *AppendEntriesReply) {
 	nextIndex := reply.ConflictIndex
 	//reply.ConflictTerm ==-1 表示 follower 日志比 leader 短，直接回退到 follower 日志末尾即可。
 	if reply.ConflictTerm != -1 {
-		//同一个日志索引，在 leader 和 follower 上 term 不同
+		//同一个日志索引，在 leader 和 follower 上 term 不同，回退到 follower 上该 term 的第一条日志索引。
 		for i := rf.lastLogIndex(); i >= 1; i-- {
 			if rf.logTermAt(i) == reply.ConflictTerm {
 				nextIndex = i + 1
@@ -101,12 +97,9 @@ func (rf *Raft) dealAppendEntriesConflict(
 			}
 		}
 	}
-
 	nextIndex = max(1, nextIndex)
 	nextIndex = min(rf.lastLogIndex()+1, nextIndex)
-
 	rf.nextIndex[server] = nextIndex
-
 	retryArgs := &AppendEntriesArgs{
 		Term:         rf.currentTerm,
 		LeaderId:     rf.me,
@@ -123,6 +116,8 @@ func (rf *Raft) dealAppendEntriesConflict(
 func (rf *Raft) ReceiveAppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+
+	//#########   检验身份、任期、日志prev索引以及对应任期	##################
 	if args.Term > rf.currentTerm {
 		rf.becomFollower(args.Term)
 	}
@@ -143,7 +138,7 @@ func (rf *Raft) ReceiveAppendEntries(args *AppendEntriesArgs, reply *AppendEntri
 		reply.ConflictIndex = rf.lastLogIndex() + 1
 		return
 	}
-	if rf.logTermAt(args.PrevLogIndex) != args.PrevLogTerm {
+	if rf.logTermAt(args.PrevLogIndex) != args.PrevLogTerm { //索引相同，但任期不同，说明日志冲突
 		reply.Success = false
 		reply.Term = rf.currentTerm
 		reply.ConflictTerm = rf.logTermAt(args.PrevLogIndex)
@@ -153,16 +148,26 @@ func (rf *Raft) ReceiveAppendEntries(args *AppendEntriesArgs, reply *AppendEntri
 		}
 		return
 	}
+
+	//########   检验通过；追加或覆盖冲突日志	##################
+
+	logsChanged := false
 	for i := 0; i < len(args.Entries); i++ {
 		localIndex := args.PrevLogIndex + 1 + i
 		if localIndex > rf.lastLogIndex() {
 			rf.logs = append(rf.logs, args.Entries[i:]...)
+			logsChanged = true
 			break
 		}
 		if rf.logTermAt(localIndex) != args.Entries[i].Term {
+			//覆盖冲突日志
 			rf.replaceLogFrom(localIndex, args.Entries[i:])
+			logsChanged = true
 			break
 		}
+	}
+	if logsChanged {
+		rf.persist()
 	}
 	reply.Success = true
 	reply.Term = rf.currentTerm

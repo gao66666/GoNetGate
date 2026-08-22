@@ -73,6 +73,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	}
 
 	rf.logs = append(rf.logs, LogEntry{Command: command, Term: term})
+	rf.persist()
 	rf.checkCommit() // 避免单节点不会提交，立即尝试提交 leader 自己的日志。
 	commitIndex := rf.commitIndex
 	for node := range rf.peers {

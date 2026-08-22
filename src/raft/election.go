@@ -35,6 +35,7 @@ func (rf *Raft) acceptVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 	reply.ReplyIndex = rf.me
 	reply.ReplyTerm = rf.currentTerm
 	rf.voteFor = args.CandidateIndex
+	rf.persist()
 	rf.lastHeartbeatTime = time.Now()
 	rf.electionTimeout = randomElectionTimeout()
 }
@@ -44,6 +45,7 @@ func (rf *Raft) becomFollower(newTerm int) {
 	if newTerm > rf.currentTerm {
 		rf.currentTerm = newTerm
 		rf.voteFor = -1
+		rf.persist()
 	}
 	rf.character = Follower
 	rf.votesGranted = nil
@@ -132,10 +134,11 @@ func (rf *Raft) ticker() {
 		if rf.character == Leader {
 			rf.broadcastHeartbeat()
 		} else if time.Since(rf.lastHeartbeatTime) >= rf.electionTimeout {
-			rf.character = Candidate
-			rf.currentTerm++
-			rf.voteFor = rf.me
-			rf.votesGranted = map[int]bool{rf.me: true}
+				rf.character = Candidate
+				rf.currentTerm++
+				rf.voteFor = rf.me
+				rf.persist()
+				rf.votesGranted = map[int]bool{rf.me: true}
 			if len(rf.votesGranted) > len(rf.peers)/2 {
 				rf.becomeLeader()
 				return
