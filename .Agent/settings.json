@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cp /tmp/6.824-labs/Makefile \"e:/project/mitLab/\")",
+      "Bash(cp -r /tmp/6.824-labs/src \"e:/project/mitLab/\")",
+      "Bash(go version *)",
+      "Bash(go env *)",
+      "Bash(go build *)",
+      "Bash(wsl --version)",
+      "Bash(wsl go *)",
+      "Bash(go run *)",
+      "Bash(git checkout *)",
+      "Bash(timeout 15 go run ./main/test_windows.go)",
+      "Bash(go test *)",
+      "Bash(timeout 30 go run ./main/test_windows.go)",
+      "Bash(cd e:/project/mitLab/src && rm -f mr-* && rm -f main/test_windows.go && rm -f mr/coordinator_test.go && echo \"cleaned\")",
+      "Bash(rm -f mrcoordinator.exe mrworker.exe)"
+    ],
+    "additionalDirectories": [
+      "E:\\project\\mitLab\\src"
+    ]
+  }
+}

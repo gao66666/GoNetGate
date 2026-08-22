@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go build *)",
+      "Bash(go test *)",
+      "Bash(docker --version)",
+      "Bash(docker info *)",
+      "Bash(docker build *)",
+      "Bash(wsl docker *)",
+      "Bash(wsl which *)",
+      "Bash(\"/c/Program Files/Docker/Docker/Docker Desktop.exe\")",
+      "Bash(break)",
+      "Bash(docker run *)",
+      "Bash(sed -i 's/\\\\r$//' run_test.sh)",
+      "Bash(chmod +x run_test.sh)",
+      "Bash(MSYS_NO_PATHCONV=1 docker run --rm -v \"e:/project/mitLab/src:/lab\" -w /lab/main mit6824lab bash -c 'cd /lab/mrapps && go build -buildmode=plugin -race wc.go 2>&1 | tail -3 && echo \"wc OK\"')",
+      "Bash(MSYS_NO_PATHCONV=1 docker run --rm -v e:/project/mitLab/src:/lab -w /lab/main mit6824lab bash -c ' *)",
+      "Bash(python3 -c ' *)",
+      "Bash(python -c ' *)",
+      "Bash(git rebase *)",
+      "Bash(git stash *)",
+      "Bash(go vet *)"
+    ]
+  }
+}
