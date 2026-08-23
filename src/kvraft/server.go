@@ -1,6 +1,7 @@
 package kvraft
 
 import (
+	"bytes"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -32,11 +33,12 @@ type Op struct {
 }
 
 type KVServer struct {
-	mu      sync.Mutex
-	me      int
-	rf      *raft.Raft
-	applyCh chan raft.ApplyMsg
-	dead    int32 // set by Kill()
+	mu        sync.Mutex
+	me        int
+	rf        *raft.Raft
+	applyCh   chan raft.ApplyMsg
+	persister *raft.Persister
+	dead      int32 // set by Kill()
 
 	maxraftstate int // snapshot if log grows this big
 
@@ -59,12 +61,57 @@ type notifyResult struct {
 	SeqId    int
 }
 
+// encodeSnapshotLocked 序列化状态机及其去重状态。
+// 调用方必须持有 kv.mu。
+func (kv *KVServer) encodeSnapshotLocked() []byte {
+	var buffer bytes.Buffer
+	encoder := labgob.NewEncoder(&buffer)
+	if encoder.Encode(kv.db) != nil || encoder.Encode(kv.lastSeq) != nil {
+		return nil
+	}
+	return buffer.Bytes()
+}
+
+// restoreSnapshotLocked 从快照恢复状态机及去重状态。
+// 调用方必须持有 kv.mu。
+func (kv *KVServer) restoreSnapshotLocked(snapshot []byte) {
+	if len(snapshot) == 0 {
+		return
+	}
+
+	decoder := labgob.NewDecoder(bytes.NewBuffer(snapshot))
+	var db map[string]string
+	var lastSeq map[int64]int
+	if decoder.Decode(&db) != nil || decoder.Decode(&lastSeq) != nil {
+		return
+	}
+
+	if db == nil {
+		db = make(map[string]string)
+	}
+	if lastSeq == nil {
+		lastSeq = make(map[int64]int)
+	}
+	kv.db = db
+	kv.lastSeq = lastSeq
+}
+
 func (kv *KVServer) applyLoop() {
 	for msg := range kv.applyCh {
+		if msg.SnapshotValid {
+			if kv.rf.CondInstallSnapshot(msg.SnapshotTerm, msg.SnapshotIndex, msg.Snapshot) {
+				kv.mu.Lock()
+				kv.restoreSnapshotLocked(msg.Snapshot)
+				kv.mu.Unlock()
+			}
+			continue
+		}
+
 		if !msg.CommandValid {
 			continue
 		}
 		var resultCh chan notifyResult
+		var snapshot []byte
 
 		kv.mu.Lock()
 		op := msg.Command.(Op)
@@ -97,10 +144,17 @@ func (kv *KVServer) applyLoop() {
 			delete(kv.notify, id)
 			resultCh = ch
 		}
+		// 如果开启了快照功能且 Raft 状态大小超过阈值，则生成快照。
+		if kv.maxraftstate != -1 && kv.persister.RaftStateSize() >= kv.maxraftstate {
+			snapshot = kv.encodeSnapshotLocked()
+		}
 		kv.mu.Unlock()
 
 		if resultCh != nil {
 			resultCh <- result
+		}
+		if snapshot != nil {
+			kv.rf.Snapshot(msg.CommandIndex, snapshot)
 		}
 		// 这里按顺序实际执行 Get / Put / Append，
 		// 更新 kv.db、去重记录，并通知等待 msg.CommandIndex 的 RPC handler。
@@ -274,6 +328,7 @@ func StartKVServer(servers []*labrpc.ClientEnd, me int, persister *raft.Persiste
 	kv := new(KVServer)
 	kv.me = me
 	kv.maxraftstate = maxraftstate
+	kv.persister = persister
 
 	// You may need initialization code here.
 

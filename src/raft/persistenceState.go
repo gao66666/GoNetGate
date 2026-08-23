@@ -69,8 +69,10 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	// snapshot 必须对应已实际 apply 的日志。
-	if index <= rf.lastIncludedIndex || index > rf.lastAppliedIndex {
+	// 状态机只会为已经执行的已提交日志请求快照。applyCh 的接收方
+	// 可能先于 applyLogs 更新 lastAppliedIndex 运行，因此以 commitIndex
+	// 作为 Raft 侧的安全上界，避免拒绝有效快照。
+	if index <= rf.lastIncludedIndex || index > rf.commitIndex {
 		return
 	}
 
